@@ -91,6 +91,9 @@ def build_gemini_prompt(current_time_str, weekday_korean, today_date_str, has_im
     5. DueDate & EventTime (사건 발생 일시와 실제 스케줄/약속의 명확한 구분):
        - [매우 중요] 과거의 사건 발생 시각이나 진술 속에 등장하는 참고 날짜/시간은 구글 캘린더 등록용 날짜(DueDate, EventTime)에서 철저히 제외할 것!
        - 오직 현재 시각({current_time_str}) 이후로 향후 예정된 출석 요구일, 다음 미팅 약속, 마감 기한 등 실제 미래 스케줄만 날짜(YYYY-MM-DD)와 시간(HH:MM, 24시간제)으로 추출해. 미래 약속이 없으면 반드시 빈칸("")으로 비워둘 것.
+    6. Location (약속 장소/업체명/주소 추출 — 내비게이션 길찾기 연동용):
+       - 음성이나 첨부 사진에서 실제 방문할 약속 장소, 업체명, 병원/식당/건물명, 지명 또는 도로명·지번 주소가 언급된 경우 내비게이션 검색이 가능하도록 간결하게 추출해(예: '부천 속편한내과', '서울 강남구 테헤란로 123', '여의도 IFC몰').
+       - 장소 언급이 없거나 전화·온라인 회의 등 이동 장소가 없는 일정이라면 반드시 빈칸("")으로 비워둘 것.
 
     [출력 JSON 규격]
     {{
@@ -99,7 +102,8 @@ def build_gemini_prompt(current_time_str, weekday_korean, today_date_str, has_im
         "Summary": "[{today_date_str}] 전체 내용을 관통하는 큰 타이틀 요약",
         "Details": "[파트 1: 상세 주제별 다중 요약 및 문답(Q&A) / 이미지 사양 정리]\\n- 핵심 요약: ...\\n- 문답(Q&A): Q. ... / A. ...\\n\\n[파트 2: 전체 녹음 원본 받아쓰기]\\n(전체 받아쓰기 내용 기재)",
         "DueDate": "YYYY-MM-DD (과거 사건일시는 제외하고 실제 미래 약속만 기재, 없으면 빈칸)",
-        "EventTime": "HH:MM (실제 미래 약속 시간만 기재, 없으면 빈칸)"
+        "EventTime": "HH:MM (실제 미래 약속 시간만 기재, 없으면 빈칸)",
+        "Location": "약속 장소/업체명/주소 (내비 검색용, 언급 없으면 빈칸)"
     }}
     """
     return prompt
@@ -728,13 +732,14 @@ def show_api_guide_modal():
                 save_api_key_permanently(modal_key)
             st.rerun()
 
-def add_to_google_calendar(creds, summary, assignee, details, due_date, event_time):
+def add_to_google_calendar(creds, summary, assignee, details, due_date, event_time, location=""):
     if not due_date:
         return "일정 없음 (시트만 저장)"
     authed_session = AuthorizedSession(creds)
     calendar_url = "https://www.googleapis.com/calendar/v3/calendars/primary/events"
     title_prefix = f"[담당: {assignee}] " if assignee and assignee != "미지정" else ""
     event_title = f"{title_prefix}{summary}"
+    clean_location = (location or "").strip()
     try:
         if event_time:
             start_dt = datetime.strptime(f"{due_date} {event_time}", "%Y-%m-%d %H:%M")
@@ -744,6 +749,8 @@ def add_to_google_calendar(creds, summary, assignee, details, due_date, event_ti
             start_date_obj = datetime.strptime(due_date, "%Y-%m-%d")
             end_date_obj = start_date_obj + timedelta(days=1)
             event_body = {"summary": event_title, "description": details, "start": {"date": start_date_obj.strftime("%Y-%m-%d")}, "end": {"date": end_date_obj.strftime("%Y-%m-%d")}}
+        if clean_location:
+            event_body["location"] = clean_location
         res = authed_session.post(calendar_url, json=event_body)
         return "✅ 캘린더 등록 완료" if res.status_code in [200, 201] else f"⚠️ 캘린더 오류 ({res.status_code})"
     except Exception as cal_err:
@@ -1001,7 +1008,10 @@ with st.expander("📁 내 저장된 녹음 리스트 조회 및 바로 듣기")
                             edit_assignee = st.text_input("담당자 수정", value=assignee, key=f"e_ass_{real_sheet_row}")
                         with e_col3:
                             edit_sched = st.text_input("약속일시 (YYYY-MM-DD HH:MM)", value=sched, placeholder="예: 2026-12-01 14:00", key=f"e_sch_{real_sheet_row}")
+                        loc_match = re.search(r"📍\s*약속 장소:\s*(.+)", details or "")
+                        default_loc = loc_match.group(1).strip() if loc_match else ""
                         edit_title = st.text_input("요약(큰타이틀) 수정", value=title, key=f"e_tit_{real_sheet_row}")
+                        edit_location = st.text_input("약속 장소 (내비 길찾기·캘린더 위치용)", value=default_loc, placeholder="예: 부천 속편한내과, 서울 강남구 테헤란로 123", key=f"e_loc_{real_sheet_row}")
                         edit_details = st.text_area("상세내용 수정", value=details, height=180, key=f"e_det_{real_sheet_row}")
 
                         b_col1, b_col2, b_col3 = st.columns([1.3, 1.5, 1.0])
@@ -1026,7 +1036,7 @@ with st.expander("📁 내 저장된 녹음 리스트 조회 및 바로 듣기")
                                     parts = clean_sched.split()
                                     d_part = parts[0]
                                     t_part = parts[1] if len(parts) > 1 else ""
-                                    new_cal_status = add_to_google_calendar(creds, edit_title, edit_assignee, edit_details, d_part, t_part)
+                                    new_cal_status = add_to_google_calendar(creds, edit_title, edit_assignee, edit_details, d_part, t_part, location=edit_location.strip())
                                     try:
                                         sheet.update(
                                             range_name=f"B{real_sheet_row}:G{real_sheet_row}",
@@ -1294,8 +1304,9 @@ if analyze_clicked:
                         "Details": types.Schema(type=types.Type.STRING),
                         "DueDate": types.Schema(type=types.Type.STRING),
                         "EventTime": types.Schema(type=types.Type.STRING),
+                        "Location": types.Schema(type=types.Type.STRING),
                     },
-                    required=["Category", "Assignee", "Summary", "Details", "DueDate", "EventTime"]
+                    required=["Category", "Assignee", "Summary", "Details", "DueDate", "EventTime", "Location"]
                 )
                 gen_config = types.GenerateContentConfig(
                     response_mime_type="application/json",
@@ -1364,6 +1375,9 @@ if analyze_clicked:
                 details = result_data.get("Details", "")
                 due_date = result_data.get("DueDate", "").strip()
                 event_time = result_data.get("EventTime", "").strip()
+                location = result_data.get("Location", "").strip()
+                if location and f"약속 장소: {location}" not in details:
+                    details = f"📍 약속 장소: {location}\n\n" + details
                 
                 with st.spinner("💾 내 구글 시트 기록, 캘린더 연동 및 드라이브 자동 저장 중..."):
                     creds = get_valid_credentials()
@@ -1391,7 +1405,7 @@ if analyze_clicked:
                     else:
                         details_for_sheet = details
 
-                    calendar_status = add_to_google_calendar(creds, summary, assignee, details_for_sheet, due_date, event_time)
+                    calendar_status = add_to_google_calendar(creds, summary, assignee, details_for_sheet, due_date, event_time, location=location)
                     
                     if save_audio_toggle:
                         drive_link = upload_audio_to_drive(creds, audio_bytes, mime_type, file_title="Long_Voice_Record" if file_size_mb > 5.0 else "Voice_Record")
@@ -1413,7 +1427,8 @@ if analyze_clicked:
                 
                 st.success(f"✨ AI 분석 및 구글 시트 저장 완료! (적용 모델: `{used_model_name}` | 오늘 누적: {s_count}회)")
                 st.markdown(f"### 📌 {summary}")
-                st.write(f"**🏷️ 카테고리:** `{category}` | **👤 담당자:** `{assignee}` | **⏰ 약속일시(미래 일정):** `{due_date} {event_time}`")
+                loc_display = location if location else "미지정"
+                st.write(f"**🏷️ 카테고리:** `{category}` | **👤 담당자:** `{assignee}` | **⏰ 약속일시(미래 일정):** `{due_date} {event_time}` | **📍 약속 장소:** `{loc_display}`")
                 st.text_area("📝 상세 주제별 다중 요약 / 문답(Q&A) / 이미지 사양 및 전체 받아쓰기", value=details, height=280)
                 st.info(f"✅ 저장 상태: {backup_msg} | 캘린더 연동: {calendar_status}")
                     
