@@ -3,6 +3,9 @@ import streamlit.components.v1 as components
 import json
 import io
 import re
+import sys
+import wave
+import array
 import time
 import hashlib
 import base64
@@ -32,12 +35,17 @@ DRIVE_FOLDER_NAME = "AI_음성녹음_보관함"
 VAULT_FILE_NAME = "voice_api_key_vault.json"
 
 GEMINI_MODEL_CANDIDATES = [
-    "gemini-flash-latest",
     "gemini-2.5-flash",
-    "gemini-2.0-flash",
-    "gemini-3.8-flash",
-    "gemini-3.0-flash"
+    "gemini-flash-latest",
+    "gemini-2.0-flash"
 ]
+
+MODEL_MAX_OUTPUT_TOKENS = {
+    "gemini-2.5-flash": 65536,
+    "gemini-flash-latest": 65536,
+    "gemini-2.0-flash": 8192
+}
+DEFAULT_MAX_OUTPUT_TOKENS = 8192
 
 SHORT_AUDIO_TIMEOUT_MS = 45000
 LONG_AUDIO_TIMEOUT_MS = 300000
@@ -50,6 +58,12 @@ DAILY_FREE_LIMIT_REQUESTS = 500
 TOKENS_PER_SECOND = 32
 INLINE_LIMIT_MB = 12
 MAX_SHEET_CELL_CHARS = 45000
+MAX_CALENDAR_DESC_CHARS = 7500
+WAV_COMPRESS_MIN_BYTES = 8 * 1024 * 1024
+WAV_TARGET_SAMPLE_RATE = 16000
+DRIVE_SIMPLE_UPLOAD_LIMIT_BYTES = 5 * 1024 * 1024
+DRIVE_RESUMABLE_CHUNK_BYTES = 5 * 1024 * 1024
+DRIVE_CHUNK_MAX_RETRIES = 3
 
 IMAGE_UPLOAD_TYPES = ["png", "jpg", "jpeg", "webp"]
 
@@ -100,10 +114,10 @@ def build_gemini_prompt(current_time_str, weekday_korean, today_date_str, has_im
         "Category": "일정, 할일, 아이디어, 기록 중 하나",
         "Assignee": "담당자 이름/업체명 (없으면 '미지정')",
         "Summary": "[{today_date_str}] 전체 내용을 관통하는 큰 타이틀 요약",
-        "Details": "[파트 1: 상세 주제별 다중 요약 및 문답(Q&A) / 이미지 사양 정리]\\n- 핵심 요약: ...\\n- 문답(Q&A): Q. ... / A. ...\\n\\n[파트 2: 전체 녹음 원본 받아쓰기]\\n(전체 받아쓰기 내용 기재)",
         "DueDate": "YYYY-MM-DD (과거 사건일시는 제외하고 실제 미래 약속만 기재, 없으면 빈칸)",
         "EventTime": "HH:MM (실제 미래 약속 시간만 기재, 없으면 빈칸)",
-        "Location": "약속 장소/업체명/주소 (내비 검색용, 언급 없으면 빈칸)"
+        "Location": "약속 장소/업체명/주소 (내비 검색용, 언급 없으면 빈칸)",
+        "Details": "[파트 1: 상세 주제별 다중 요약 및 문답(Q&A) / 이미지 사양 정리]\\n- 핵심 요약: ...\\n- 문답(Q&A): Q. ... / A. ...\\n\\n[파트 2: 전체 녹음 원본 받아쓰기]\\n(전체 받아쓰기 내용 기재)"
     }}
     """
     return prompt
@@ -306,11 +320,14 @@ if "credentials" not in st.session_state and "code" in st.query_params and "stat
         st.query_params.clear()
         st.stop()
 
+if "credentials" not in st.session_state and "rt" in st.query_params:
+    st.session_state["logged_out_flag"] = False
+
 if "credentials" not in st.session_state and not st.session_state.get("logged_out_flag"):
     existing_cookies = all_cookies or {}
     raw_rt_cookie = existing_cookies.get("voice_rt", "")
     raw_rt_param = st.query_params.get("rt", "")
-    encoded_rt = raw_rt_cookie or raw_rt_param or st.session_state.get("saved_rt_encoded", "")
+    encoded_rt = raw_rt_param or raw_rt_cookie or st.session_state.get("saved_rt_encoded", "")
     if not encoded_rt and not st.session_state.get("cookie_sync_checked"):
         st.session_state["cookie_sync_checked"] = True
         time.sleep(0.5)
@@ -328,8 +345,14 @@ if "credentials" not in st.session_state and not st.session_state.get("logged_ou
             if "rt" not in st.query_params:
                 st.query_params["rt"] = encoded_rt
         except Exception:
+            st.session_state["saved_rt_encoded"] = ""
             if "rt" in st.query_params:
                 del st.query_params["rt"]
+            try:
+                cookie_manager.delete("voice_rt", key="del_expired_rt_cookie")
+            except Exception:
+                pass
+            st.rerun()
 
 def get_valid_credentials():
     creds = st.session_state["credentials"]
@@ -475,8 +498,8 @@ def load_api_key_from_cloud_vault(creds):
 
 if "credentials" not in st.session_state:
     if "code" in st.query_params or "rt" in st.query_params:
-        st.markdown("<div style='text-align: center; padding-top: 60px;'><div style='font-size: 40px; margin-bottom: 15px;'>⏳</div><div style='font-size: 18px; font-weight: 800; color: #1e293b;'>구글 계정 연동 중입니다...</div></div>", unsafe_allow_html=True)
-        st.stop()
+        st.query_params.clear()
+        st.rerun()
         
     if "login_delay_done" not in st.session_state:
         st.session_state["login_delay_done"] = True
@@ -612,18 +635,98 @@ if not st.session_state["saved_api_key"] and not st.session_state.get("key_clear
             pass
 
 def upload_audio_to_drive(creds, audio_bytes, mime_type, file_title="Voice_Record"):
+    if not audio_bytes:
+        return ""
     authed_session = AuthorizedSession(creds)
     folder_id = get_or_create_drive_folder(creds, DRIVE_FOLDER_NAME)
-    ext = "mp3" if "mp3" in mime_type else ("m4a" if "mp4" in mime_type else "wav")
+    ext = "mp3" if "mp3" in mime_type else ("m4a" if "mp4" in mime_type else ("ogg" if "ogg" in mime_type else "wav"))
     metadata = {"name": f"{file_title}_{datetime.now(KST).strftime('%Y%m%d_%H%M%S')}.{ext}"}
     if folder_id:
         metadata["parents"] = [folder_id]
-    files = {"data": ("metadata", json.dumps(metadata), "application/json"), "file": ("audio", audio_bytes, mime_type)}
+
+    total_size = len(audio_bytes)
+
+    # 5MB 이하 소용량: 기존 multipart 업로드 유지
+    if total_size <= DRIVE_SIMPLE_UPLOAD_LIMIT_BYTES:
+        files = {"data": ("metadata", json.dumps(metadata), "application/json"), "file": ("audio", audio_bytes, mime_type)}
+        try:
+            res = authed_session.post(
+                "https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart",
+                files=files,
+                timeout=120
+            )
+            if res.status_code in [200, 201]:
+                file_id = res.json().get("id")
+                return f"https://drive.google.com/file/d/{file_id}/view" if file_id else ""
+            return ""
+        except Exception:
+            return ""
+
+    # 5MB 초과 대용량: Google Drive API v3 Resumable 청크 이어올리기
     try:
-        res = authed_session.post("https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart", files=files)
-        if res.status_code in [200, 201]:
-            file_id = res.json().get("id")
-            return f"https://drive.google.com/file/d/{file_id}/view"
+        init_headers = {
+            "Content-Type": "application/json; charset=UTF-8",
+            "X-Upload-Content-Type": mime_type,
+            "X-Upload-Content-Length": str(total_size),
+        }
+        init_res = authed_session.post(
+            "https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable",
+            data=json.dumps(metadata).encode("utf-8"),
+            headers=init_headers,
+            timeout=60,
+        )
+        if init_res.status_code not in (200, 201):
+            return ""
+
+        upload_url = init_res.headers.get("Location")
+        if not upload_url:
+            return ""
+
+        offset = 0
+        while offset < total_size:
+            end = min(offset + DRIVE_RESUMABLE_CHUNK_BYTES, total_size)
+            chunk = audio_bytes[offset:end]
+            chunk_headers = {
+                "Content-Length": str(len(chunk)),
+                "Content-Type": mime_type,
+                "Content-Range": f"bytes {offset}-{end - 1}/{total_size}",
+            }
+
+            put_res = None
+            for attempt in range(DRIVE_CHUNK_MAX_RETRIES):
+                put_res = authed_session.put(
+                    upload_url,
+                    data=chunk,
+                    headers=chunk_headers,
+                    timeout=180,
+                )
+                if put_res.status_code in (200, 201, 308):
+                    break
+                if put_res.status_code in (429, 500, 502, 503, 504) and attempt < DRIVE_CHUNK_MAX_RETRIES - 1:
+                    time.sleep(2 ** attempt)
+                    continue
+                return ""
+
+            if put_res is None:
+                return ""
+
+            if put_res.status_code in (200, 201):
+                file_id = put_res.json().get("id")
+                return f"https://drive.google.com/file/d/{file_id}/view" if file_id else ""
+
+            if put_res.status_code == 308:
+                range_header = put_res.headers.get("Range")
+                if range_header and "-" in range_header:
+                    try:
+                        last_byte = int(range_header.split("-")[-1])
+                        offset = last_byte + 1
+                    except ValueError:
+                        offset = end
+                else:
+                    offset = end
+            else:
+                return ""
+
         return ""
     except Exception:
         return ""
@@ -673,20 +776,336 @@ def detect_audio_mime_type(audio_bytes):
         return "audio/ogg"
     return "audio/wav"
 
+def compress_wav_for_speech(audio_bytes, min_bytes=WAV_COMPRESS_MIN_BYTES, target_rate=WAV_TARGET_SAMPLE_RATE):
+    """외부 패키지 없이 표준 라이브러리(wave, array, io)만으로 대용량 16-bit WAV를 16kHz 이하 모노로 고속 경량화합니다."""
+    try:
+        if not isinstance(audio_bytes, (bytes, bytearray, memoryview)):
+            return audio_bytes
+        orig_len = len(audio_bytes)
+        if orig_len < min_bytes or orig_len < 44:
+            return audio_bytes
+        if audio_bytes[:4] != b"RIFF" or audio_bytes[8:12] != b"WAVE":
+            return audio_bytes
+
+        with wave.open(io.BytesIO(audio_bytes), "rb") as wf_in:
+            nchannels = wf_in.getnchannels()
+            sampwidth = wf_in.getsampwidth()
+            framerate = wf_in.getframerate()
+            comptype = wf_in.getcomptype()
+
+            if sampwidth != 2 or comptype != "NONE" or nchannels < 1 or framerate <= 0:
+                return audio_bytes
+            if nchannels == 1 and framerate <= target_rate:
+                return audio_bytes
+
+            step = max(1, round(framerate / target_rate)) if framerate > target_rate else 1
+            out_rate = framerate // step
+            if nchannels == 1 and step == 1:
+                return audio_bytes
+
+            stride = nchannels * step
+            frame_size = nchannels * sampwidth
+            chunk_frames = step * 32768
+            need_byteswap = sys.byteorder != "little"
+
+            out_buf = io.BytesIO()
+            with wave.open(out_buf, "wb") as wf_out:
+                wf_out.setnchannels(1)
+                wf_out.setsampwidth(2)
+                wf_out.setframerate(out_rate)
+
+                channel_offset = 0
+                channel_checked = (nchannels == 1)
+
+                while True:
+                    raw = wf_in.readframes(chunk_frames)
+                    if not raw:
+                        break
+                    rem = len(raw) % frame_size
+                    if rem:
+                        raw = raw[:-rem]
+                        if not raw:
+                            break
+
+                    samples = array.array("h")
+                    samples.frombytes(raw)
+                    if need_byteswap:
+                        samples.byteswap()
+
+                    if not channel_checked:
+                        probe_l = samples[0::stride]
+                        if probe_l and not any(probe_l):
+                            probe_r = samples[1::stride]
+                            if any(probe_r):
+                                channel_offset = 1
+                        channel_checked = True
+
+                    reduced = samples[channel_offset::stride]
+                    if need_byteswap:
+                        reduced.byteswap()
+                    wf_out.writeframesraw(reduced.tobytes())
+
+            compressed_bytes = out_buf.getvalue()
+            if not compressed_bytes or len(compressed_bytes) >= orig_len:
+                return audio_bytes
+            return compressed_bytes
+    except Exception:
+        return audio_bytes
+
+ALLOWED_CATEGORIES = {"일정", "할일", "아이디어", "기록"}
+EXPECTED_JSON_KEYS = ("Category", "Assignee", "Summary", "DueDate", "EventTime", "Location", "Details")
+EMPTY_PLACEHOLDERS = {"없음", "해당없음", "해당 없음", "미지정", "null", "none", "n/a", "-"}
+
+def _strip_code_fences(text):
+    cleaned = text.lstrip("\ufeff").strip()
+    cleaned = re.sub(r"^```(?:json|JSON)?\s*\r?\n?", "", cleaned)
+    cleaned = re.sub(r"\r?\n?```\s*$", "", cleaned)
+    return cleaned.strip()
+
+def _trim_incomplete_trailing_escape(s):
+    s = re.sub(r"\\u[0-9a-fA-F]{0,3}$", "", s)
+    bs_count = len(s) - len(s.rstrip("\\"))
+    if bs_count % 2 == 1:
+        s = s[:-1]
+    return s
+
+def _repair_truncated_json(text):
+    start_idx = text.find("{")
+    if start_idx == -1:
+        return None
+    s = text[start_idx:]
+
+    in_string = False
+    escape = False
+    for ch in s:
+        if in_string:
+            if escape:
+                escape = False
+            elif ch == "\\":
+                escape = True
+            elif ch == '"':
+                in_string = False
+        else:
+            if ch == '"':
+                in_string = True
+
+    repaired = s
+    if in_string:
+        repaired = _trim_incomplete_trailing_escape(repaired) + '"'
+
+    def _close_and_parse(candidate):
+        c = candidate.rstrip()
+        if c.endswith(":"):
+            c += ' ""'
+        c = re.sub(r",\s*$", "", c)
+        in_str = False
+        esc = False
+        stk = []
+        for ch in c:
+            if in_str:
+                if esc:
+                    esc = False
+                elif ch == "\\":
+                    esc = True
+                elif ch == '"':
+                    in_str = False
+            else:
+                if ch == '"':
+                    in_str = True
+                elif ch in "{[":
+                    stk.append(ch)
+                elif ch == "}" and stk and stk[-1] == "{":
+                    stk.pop()
+                elif ch == "]" and stk and stk[-1] == "[":
+                    stk.pop()
+        closing = "".join("}" if b == "{" else "]" for b in reversed(stk))
+        try:
+            obj = json.loads(c + closing, strict=False)
+            return obj if isinstance(obj, dict) else None
+        except Exception:
+            return None
+
+    parsed = _close_and_parse(repaired)
+    if parsed is not None:
+        return parsed
+
+    trimmed = re.sub(r',\s*"[^"]*"\s*:?\s*$', "", repaired.rstrip())
+    if trimmed != repaired.rstrip():
+        return _close_and_parse(trimmed)
+    return None
+
+def _unescape_json_fragment(val):
+    val = _trim_incomplete_trailing_escape(val)
+    try:
+        return json.loads(f'"{val}"', strict=False)
+    except Exception:
+        def _decode_u(match):
+            try:
+                return chr(int(match.group(1), 16))
+            except Exception:
+                return match.group(0)
+        val = re.sub(r"\\u([0-9a-fA-F]{4})", _decode_u, val)
+        return (
+            val.replace("\\n", "\n")
+               .replace("\\r", "\r")
+               .replace("\\t", "\t")
+               .replace('\\"', '"')
+               .replace("\\\\", "\\")
+        )
+
+def _extract_fields_by_key_boundaries(text):
+    key_pattern = re.compile(r'"(?P<key>' + "|".join(EXPECTED_JSON_KEYS) + r')"\s*:\s*"')
+    matches = list(key_pattern.finditer(text))
+    if not matches:
+        return {}
+    extracted = {}
+    for idx, match in enumerate(matches):
+        key = match.group("key")
+        val_start = match.end()
+        if idx + 1 < len(matches):
+            raw_slice = text[val_start:matches[idx + 1].start()]
+            raw_slice = re.sub(r'"\s*,\s*$', "", raw_slice.rstrip())
+        else:
+            raw_slice = text[val_start:]
+            raw_slice = re.sub(r'"\s*,?\s*\}?\s*$', "", raw_slice.rstrip())
+        extracted[key] = _unescape_json_fragment(raw_slice)
+    return extracted
+
+def _to_clean_str(val):
+    if val is None:
+        return ""
+    if isinstance(val, str):
+        return val
+    if isinstance(val, list):
+        return "\n".join(str(x) for x in val if x is not None)
+    return str(val)
+
+def _normalize_gemini_result(data, today_date_str):
+    category = _to_clean_str(data.get("Category")).strip()
+    if category not in ALLOWED_CATEGORIES:
+        category = "기록"
+    assignee = _to_clean_str(data.get("Assignee")).strip()
+    if not assignee or assignee.lower() in EMPTY_PLACEHOLDERS:
+        assignee = "미지정"
+    summary = _to_clean_str(data.get("Summary")).strip()
+    if not summary:
+        summary = f"[{today_date_str}] 음성 분석 기록"
+    details = _to_clean_str(data.get("Details")).strip()
+    due_date = _to_clean_str(data.get("DueDate")).strip()
+    if due_date.lower() in EMPTY_PLACEHOLDERS:
+        due_date = ""
+    event_time = _to_clean_str(data.get("EventTime")).strip()
+    if event_time.lower() in EMPTY_PLACEHOLDERS:
+        event_time = ""
+    location = _to_clean_str(data.get("Location")).strip()
+    if location.lower() in EMPTY_PLACEHOLDERS:
+        location = ""
+    return {
+        "Category": category,
+        "Assignee": assignee,
+        "Summary": summary,
+        "Details": details,
+        "DueDate": due_date,
+        "EventTime": event_time,
+        "Location": location,
+    }
+
+def safe_parse_gemini_json(raw_text, today_date_str):
+    if not raw_text or not isinstance(raw_text, str) or not raw_text.strip():
+        return _normalize_gemini_result({}, today_date_str)
+    cleaned = _strip_code_fences(raw_text)
+    for strict_mode in (True, False):
+        try:
+            parsed = json.loads(cleaned, strict=strict_mode)
+            if isinstance(parsed, list) and parsed and isinstance(parsed[0], dict):
+                parsed = parsed[0]
+            if isinstance(parsed, dict):
+                return _normalize_gemini_result(parsed, today_date_str)
+        except Exception:
+            pass
+    repaired = _repair_truncated_json(cleaned)
+    if isinstance(repaired, dict):
+        return _normalize_gemini_result(repaired, today_date_str)
+    regex_extracted = _extract_fields_by_key_boundaries(cleaned)
+    if regex_extracted:
+        return _normalize_gemini_result(regex_extracted, today_date_str)
+    return _normalize_gemini_result({"Details": cleaned}, today_date_str)
+
+def extract_response_text(response):
+    if response is None:
+        return "", "EMPTY_RESPONSE_OBJECT"
+    finish_reason_str = ""
+    candidates = getattr(response, "candidates", None) or []
+    if candidates:
+        fr = getattr(candidates[0], "finish_reason", None)
+        if fr is not None:
+            finish_reason_str = str(fr)
+    try:
+        direct_text = response.text
+        if isinstance(direct_text, str) and direct_text.strip():
+            return direct_text, finish_reason_str
+    except Exception:
+        pass
+    collected_parts = []
+    for cand in candidates:
+        content = getattr(cand, "content", None)
+        parts = getattr(content, "parts", None) or []
+        for part in parts:
+            if getattr(part, "thought", False):
+                continue
+            p_text = getattr(part, "text", None)
+            if isinstance(p_text, str) and p_text:
+                collected_parts.append(p_text)
+        if collected_parts:
+            break
+    if collected_parts:
+        joined = "".join(collected_parts)
+        if joined.strip():
+            return joined, finish_reason_str
+    reasons = []
+    prompt_fb = getattr(response, "prompt_feedback", None)
+    block_reason = getattr(prompt_fb, "block_reason", None)
+    if block_reason:
+        reasons.append(f"block_reason={block_reason}")
+    if finish_reason_str:
+        reasons.append(f"finish_reason={finish_reason_str}")
+    return "", (", ".join(reasons) if reasons else "EMPTY_TEXT")
+
+def build_model_gen_config(model_name, json_schema):
+    max_tokens = MODEL_MAX_OUTPUT_TOKENS.get(model_name, DEFAULT_MAX_OUTPUT_TOKENS)
+    config_kwargs = {
+        "response_mime_type": "application/json",
+        "response_schema": json_schema,
+        "temperature": 0.1,
+        "max_output_tokens": max_tokens,
+    }
+    if ("2.5" in model_name or "latest" in model_name) and hasattr(types, "ThinkingConfig"):
+        try:
+            config_kwargs["thinking_config"] = types.ThinkingConfig(thinking_budget=0)
+        except Exception:
+            pass
+    return types.GenerateContentConfig(**config_kwargs)
+
 if "last_processed_hash" not in st.session_state:
     st.session_state["last_processed_hash"] = None
 
-def generate_with_model_fallback(client_gemini, contents_payload, gen_config):
+def generate_with_model_fallback(client_gemini, contents_payload, json_schema):
     last_error = None
     for attempt in range(2):
         for model_name in GEMINI_MODEL_CANDIDATES:
             try:
+                model_config = build_model_gen_config(model_name, json_schema)
                 response = client_gemini.models.generate_content(
                     model=model_name,
                     contents=contents_payload,
-                    config=gen_config
+                    config=model_config
                 )
-                return response, model_name
+                raw_text, finish_reason_str = extract_response_text(response)
+                if not raw_text.strip():
+                    last_error = RuntimeError(f"AI 응답 본문이 비어 있습니다 (모델: {model_name}, 사유: {finish_reason_str})")
+                    time.sleep(RETRY_DELAY_SECONDS)
+                    continue
+                return raw_text, model_name, finish_reason_str
             except Exception as err:
                 err_str = str(err)
                 err_lower = err_str.lower()
@@ -697,7 +1116,7 @@ def generate_with_model_fallback(client_gemini, contents_payload, gen_config):
                     time.sleep(RETRY_DELAY_SECONDS)
                     continue
                 raise err
-    raise last_error
+    raise last_error if last_error else RuntimeError("모든 Gemini 모델 호출에 실패했습니다.")
 
 def save_api_key_permanently(raw_key):
     clean_key = raw_key.strip()
@@ -740,18 +1159,25 @@ def add_to_google_calendar(creds, summary, assignee, details, due_date, event_ti
     title_prefix = f"[담당: {assignee}] " if assignee and assignee != "미지정" else ""
     event_title = f"{title_prefix}{summary}"
     clean_location = (location or "").strip()
+
+    safe_details = details or ""
+    if len(safe_details) > MAX_CALENDAR_DESC_CHARS:
+        trunc_notice = "\n\n... [⚠️ 내용이 길어 일부 생략되었습니다. 전체 전문은 구글 시트(Voice_Log_DB)에서 확인하세요.]"
+        cut_limit = max(0, MAX_CALENDAR_DESC_CHARS - len(trunc_notice))
+        safe_details = safe_details[:cut_limit].rstrip() + trunc_notice
+
     try:
         if event_time:
             start_dt = datetime.strptime(f"{due_date} {event_time}", "%Y-%m-%d %H:%M")
             end_dt = start_dt + timedelta(hours=DEFAULT_EVENT_HOURS)
-            event_body = {"summary": event_title, "description": details, "start": {"dateTime": start_dt.strftime("%Y-%m-%dT%H:%M:00"), "timeZone": TIMEZONE}, "end": {"dateTime": end_dt.strftime("%Y-%m-%dT%H:%M:00"), "timeZone": TIMEZONE}}
+            event_body = {"summary": event_title, "description": safe_details, "start": {"dateTime": start_dt.strftime("%Y-%m-%dT%H:%M:00"), "timeZone": TIMEZONE}, "end": {"dateTime": end_dt.strftime("%Y-%m-%dT%H:%M:00"), "timeZone": TIMEZONE}}
         else:
             start_date_obj = datetime.strptime(due_date, "%Y-%m-%d")
             end_date_obj = start_date_obj + timedelta(days=1)
-            event_body = {"summary": event_title, "description": details, "start": {"date": start_date_obj.strftime("%Y-%m-%d")}, "end": {"date": end_date_obj.strftime("%Y-%m-%d")}}
+            event_body = {"summary": event_title, "description": safe_details, "start": {"date": start_date_obj.strftime("%Y-%m-%d")}, "end": {"date": end_date_obj.strftime("%Y-%m-%d")}}
         if clean_location:
             event_body["location"] = clean_location
-        res = authed_session.post(calendar_url, json=event_body)
+        res = authed_session.post(calendar_url, json=event_body, timeout=60)
         return "✅ 캘린더 등록 완료" if res.status_code in [200, 201] else f"⚠️ 캘린더 오류 ({res.status_code})"
     except Exception as cal_err:
         return f"⚠️ 캘린더 형식 오류 ({cal_err})"
@@ -1273,11 +1699,18 @@ if analyze_clicked:
         if st.session_state.get("last_processed_hash") == current_audio_hash and not force_reanalyze_toggle:
             st.warning("⚠️ 방금 분석 및 시트 저장이 완료된 동일한 음성/사진 데이터입니다. (실수로 인한 중복 저장을 방지했습니다. 같은 파일을 다시 분석하려면 위 '🔄 방금 분석한 동일 음성/사진이라도 강제로 다시 분석하기'에 체크한 뒤 눌러주세요.)")
         else:
-            file_size_mb = len(audio_bytes) / (1024 * 1024)
-            total_images_mb = sum(len(item["bytes"]) for item in image_items) / (1024 * 1024)
-            total_payload_mb = file_size_mb + total_images_mb
-            has_image_flag = len(image_items) > 0
+            current_stage = "1. 오디오 전처리"
             try:
+                orig_size_mb = len(audio_bytes) / (1024 * 1024)
+                if mime_type == "audio/wav" and len(audio_bytes) >= WAV_COMPRESS_MIN_BYTES:
+                    with st.spinner(f"🗜️ 대용량 녹음({orig_size_mb:.1f}MB)을 고속 경량화 변환 중입니다..."):
+                        audio_bytes = compress_wav_for_speech(audio_bytes)
+
+                file_size_mb = len(audio_bytes) / (1024 * 1024)
+                total_images_mb = sum(len(item["bytes"]) for item in image_items) / (1024 * 1024)
+                total_payload_mb = file_size_mb + total_images_mb
+                has_image_flag = len(image_items) > 0
+
                 now = datetime.now(KST)
                 current_time_str = now.strftime("%Y-%m-%d %H:%M:%S")
                 weekday_korean = ["월요일", "화요일", "수요일", "목요일", "금요일", "토요일", "일요일"][now.weekday()]
@@ -1295,24 +1728,26 @@ if analyze_clicked:
                     http_options=types.HttpOptions(timeout=active_timeout_ms)
                 )
                 
-                json_schema = types.Schema(
-                    type=types.Type.OBJECT,
-                    properties={
+                schema_kwargs = {
+                    "type": types.Type.OBJECT,
+                    "properties": {
                         "Category": types.Schema(type=types.Type.STRING),
                         "Assignee": types.Schema(type=types.Type.STRING),
                         "Summary": types.Schema(type=types.Type.STRING),
-                        "Details": types.Schema(type=types.Type.STRING),
                         "DueDate": types.Schema(type=types.Type.STRING),
                         "EventTime": types.Schema(type=types.Type.STRING),
                         "Location": types.Schema(type=types.Type.STRING),
+                        "Details": types.Schema(type=types.Type.STRING),
                     },
-                    required=["Category", "Assignee", "Summary", "Details", "DueDate", "EventTime", "Location"]
-                )
-                gen_config = types.GenerateContentConfig(
-                    response_mime_type="application/json",
-                    response_schema=json_schema,
-                    temperature=0.1
-                )
+                    "required": ["Category", "Assignee", "Summary", "DueDate", "EventTime", "Location", "Details"]
+                }
+                try:
+                    json_schema = types.Schema(
+                        **schema_kwargs,
+                        property_ordering=["Category", "Assignee", "Summary", "DueDate", "EventTime", "Location", "Details"]
+                    )
+                except Exception:
+                    json_schema = types.Schema(**schema_kwargs)
                 
                 if has_image_flag:
                     spinner_msg = f"⚡ 최신 Gemini 멀티모달 AI가 음성과 사진({len(image_items)}장)을 동시에 정밀 분석 중입니다..."
@@ -1328,36 +1763,43 @@ if analyze_clicked:
                             payload_list.append(types.Part.from_bytes(data=img_item["bytes"], mime_type=img_item["mime"]))
                         payload_list.append(prompt_text)
                         
-                        response, used_model_name = generate_with_model_fallback(
+                        current_stage = "3. AI 분석 및 JSON 파싱"
+                        raw_text, used_model_name, finish_reason_str = generate_with_model_fallback(
                             client_gemini,
                             payload_list,
-                            gen_config
+                            json_schema
                         )
                     else:
                         uploaded_file_obj = None
                         try:
+                            current_stage = "2. AI 파일 업로드"
                             audio_stream = io.BytesIO(audio_bytes)
                             uploaded_file_obj = client_gemini.files.upload(
                                 file=audio_stream,
                                 config=types.UploadFileConfig(mime_type=mime_type)
                             )
+                            is_active = False
                             for _ in range(90):
                                 file_info = client_gemini.files.get(name=uploaded_file_obj.name)
                                 if file_info.state.name == "ACTIVE":
+                                    is_active = True
                                     break
                                 if file_info.state.name == "FAILED":
                                     raise RuntimeError("대용량 오디오 파일 처리 중 서버 변환 실패(FAILED)가 발생했습니다.")
                                 time.sleep(1)
+                            if not is_active:
+                                raise TimeoutError("대용량 오디오 파일이 90초 이내에 서버 준비(ACTIVE) 상태가 되지 않았습니다.")
                                 
                             payload_list = [uploaded_file_obj]
                             for img_item in image_items:
                                 payload_list.append(types.Part.from_bytes(data=img_item["bytes"], mime_type=img_item["mime"]))
                             payload_list.append(prompt_text)
                             
-                            response, used_model_name = generate_with_model_fallback(
+                            current_stage = "3. AI 분석 및 JSON 파싱"
+                            raw_text, used_model_name, finish_reason_str = generate_with_model_fallback(
                                 client_gemini,
                                 payload_list,
-                                gen_config
+                                json_schema
                             )
                         finally:
                             if uploaded_file_obj:
@@ -1366,7 +1808,12 @@ if analyze_clicked:
                                 except Exception:
                                     pass
                                 
-                    result_data = json.loads(response.text)
+                    current_stage = "3. AI 분석 및 JSON 파싱"
+                    result_data = safe_parse_gemini_json(raw_text, today_str)
+                    if "MAX_TOKENS" in (finish_reason_str or "").upper():
+                        trunc_warn = "\n\n[⚠️ 안내: 장시간 녹음으로 AI 최대 출력 길이에 도달하여 뒷부분 일부가 생략되었을 수 있습니다.]"
+                        if trunc_warn.strip() not in result_data["Details"]:
+                            result_data["Details"] = (result_data["Details"] + trunc_warn).strip()
                     st.session_state["last_processed_hash"] = current_audio_hash
                 
                 category = result_data.get("Category", "기록")
@@ -1379,11 +1826,14 @@ if analyze_clicked:
                 if location and f"약속 장소: {location}" not in details:
                     details = f"📍 약속 장소: {location}\n\n" + details
                 
+                current_stage = "4. 드라이브·시트·캘린더 저장"
                 with st.spinner("💾 내 구글 시트 기록, 캘린더 연동 및 드라이브 자동 저장 중..."):
+                    current_stage = "4. 드라이브·시트·캘린더 저장 (구글 인증 갱신)"
                     creds = get_valid_credentials()
 
                     uploaded_photo_links = []
                     if has_image_flag:
+                        current_stage = "4. 드라이브·시트·캘린더 저장 (첨부 사진 드라이브 업로드)"
                         for p_i, img_item in enumerate(image_items, start=1):
                             p_link = upload_image_to_drive(creds, img_item["bytes"], img_item["mime"], file_title=f"Voice_Photo_{p_i}")
                             if p_link:
@@ -1395,6 +1845,7 @@ if analyze_clicked:
                             details = details + photo_section
 
                     if len(details) > MAX_SHEET_CELL_CHARS:
+                        current_stage = "4. 드라이브·시트·캘린더 저장 (장문 전문 드라이브 백업)"
                         full_txt_url = upload_text_to_drive(
                             creds,
                             details,
@@ -1405,11 +1856,17 @@ if analyze_clicked:
                     else:
                         details_for_sheet = details
 
+                    current_stage = "4. 드라이브·시트·캘린더 저장 (구글 캘린더 등록)"
                     calendar_status = add_to_google_calendar(creds, summary, assignee, details_for_sheet, due_date, event_time, location=location)
                     
                     if save_audio_toggle:
+                        current_stage = "4. 드라이브·시트·캘린더 저장 (원본 음성 드라이브 업로드)"
                         drive_link = upload_audio_to_drive(creds, audio_bytes, mime_type, file_title="Long_Voice_Record" if file_size_mb > 5.0 else "Voice_Record")
-                        backup_msg = f"구글 드라이브 `{DRIVE_FOLDER_NAME}` 폴더 내 원본 저장 완료"
+                        if drive_link:
+                            backup_msg = f"구글 드라이브 `{DRIVE_FOLDER_NAME}` 폴더 내 원본 저장 완료"
+                        else:
+                            drive_link = "⚠️ 원본 음성 드라이브 업로드 실패"
+                            backup_msg = "⚠️ 원본 음성 드라이브 업로드 실패 (텍스트·시트는 정상 기록)"
                     else:
                         drive_link = "원본 음성 저장 안 함 (텍스트만 기록)"
                         backup_msg = "원본 음성 백업 제외 (텍스트 및 캘린더만 연동)"
@@ -1417,10 +1874,12 @@ if analyze_clicked:
                     if uploaded_photo_links:
                         backup_msg += f" (첨부 사진 {len(uploaded_photo_links)}장 드라이브 보관 완료)"
                         
+                    current_stage = "4. 드라이브·시트·캘린더 저장 (구글 시트 기록)"
                     schedule_display = f"{due_date} {event_time}".strip()
                     row_to_save = [current_time_str, category, assignee, summary, details_for_sheet, schedule_display, calendar_status, drive_link]
                     save_record_to_sheet(creds, row_to_save)
                     
+                    current_stage = "4. 드라이브·시트·캘린더 저장 (사용량 동기화)"
                     s_count, s_mins = sync_today_usage_from_sheet(today_str)
                     st.session_state["daily_request_count"] = s_count
                     st.session_state["daily_used_seconds"] = s_mins * 60.0
@@ -1433,4 +1892,4 @@ if analyze_clicked:
                 st.info(f"✅ 저장 상태: {backup_msg} | 캘린더 연동: {calendar_status}")
                     
             except Exception as e:
-                st.error(f"⚠️ 분석 중 오류가 발생했습니다: {e}")
+                st.error(f"⚠️ [{current_stage}] 단계에서 오류가 발생했습니다: {e}")
