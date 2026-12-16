@@ -35,20 +35,17 @@ DRIVE_FOLDER_NAME = "AI_음성녹음_보관함"
 VAULT_FILE_NAME = "voice_api_key_vault.json"
 
 GEMINI_MODEL_CANDIDATES = [
-    "gemini-3.8-flash",
+    "gemini-2.5-flash",
     "gemini-flash-latest",
-    "gemini-3.0-flash",
-    "gemini-2.5-flash"
+    "gemini-2.0-flash"
 ]
 
 MODEL_MAX_OUTPUT_TOKENS = {
-    "gemini-3.8-flash": 65536,
-    "gemini-flash-latest": 65536,
-    "gemini-3.0-flash": 65536,
     "gemini-2.5-flash": 65536,
+    "gemini-flash-latest": 65536,
     "gemini-2.0-flash": 8192
 }
-DEFAULT_MAX_OUTPUT_TOKENS = 65536
+DEFAULT_MAX_OUTPUT_TOKENS = 8192
 
 SHORT_AUDIO_TIMEOUT_MS = 45000
 LONG_AUDIO_TIMEOUT_MS = 300000
@@ -331,22 +328,10 @@ if "credentials" not in st.session_state and not st.session_state.get("logged_ou
     raw_rt_cookie = existing_cookies.get("voice_rt", "")
     raw_rt_param = st.query_params.get("rt", "")
     encoded_rt = raw_rt_param or raw_rt_cookie or st.session_state.get("saved_rt_encoded", "")
-    if not encoded_rt:
-        sync_attempts = st.session_state.get("cookie_sync_attempts", 0)
-        if sync_attempts < 2:
-            st.session_state["cookie_sync_attempts"] = sync_attempts + 1
-            st.markdown(
-                """
-                <div style="text-align: center; padding-top: 60px;">
-                    <div style="font-size: 42px; margin-bottom: 14px;">🔐</div>
-                    <div style="font-size: 18px; font-weight: 800; color: #1e293b;">자동 로그인 중입니다...</div>
-                    <div style="font-size: 14px; color: #64748b; margin-top: 6px;">저장된 구글 계정 정보를 확인하고 있습니다. 잠시만 기다려 주세요.</div>
-                </div>
-                """,
-                unsafe_allow_html=True
-            )
-            time.sleep(0.8 if sync_attempts == 0 else 1.2)
-            st.rerun()
+    if not encoded_rt and not st.session_state.get("cookie_sync_checked"):
+        st.session_state["cookie_sync_checked"] = True
+        time.sleep(0.5)
+        st.rerun()
     if encoded_rt:
         try:
             try:
@@ -357,12 +342,10 @@ if "credentials" not in st.session_state and not st.session_state.get("logged_ou
             auto_creds.refresh(Request())
             st.session_state["credentials"] = auto_creds
             st.session_state["saved_rt_encoded"] = encoded_rt
-            st.session_state["session_expired_notice"] = False
             if "rt" not in st.query_params:
                 st.query_params["rt"] = encoded_rt
         except Exception:
             st.session_state["saved_rt_encoded"] = ""
-            st.session_state["session_expired_notice"] = True
             if "rt" in st.query_params:
                 del st.query_params["rt"]
             try:
@@ -517,26 +500,33 @@ if "credentials" not in st.session_state:
     if "code" in st.query_params or "rt" in st.query_params:
         st.query_params.clear()
         st.rerun()
+        
+    if "login_delay_done" not in st.session_state:
+        st.session_state["login_delay_done"] = True
+        st.markdown(
+            """
+            <div style="text-align: center; padding-top: 60px;">
+                <div style="font-size: 40px; margin-bottom: 15px;">⏳</div>
+                <div style="font-size: 18px; font-weight: 800; color: #1e293b;">안전한 통신을 위해 보안 인증 상태를 확인하고 있습니다...</div>
+                <div style="font-size: 14px; color: #64748b; margin-top: 5px;">잠시만 기다려주세요 (약 1초 소요)</div>
+            </div>
+            """, 
+            unsafe_allow_html=True
+        )
+        time.sleep(1.2)
+        st.rerun()
 
     if len(flow_store) > 100:
         flow_store.clear()
     flow = Flow.from_client_config(client_config, scopes=SCOPES, redirect_uri=REDIRECT_URI)
     auth_url, state_key = flow.authorization_url(prompt="consent", access_type="offline", include_granted_scopes="true")
     flow_store[state_key] = flow
-
-    if st.session_state.get("session_expired_notice"):
-        login_notice_html = "<div style='background:#fef3c7; border:1px solid #f59e0b; color:#92400e; padding:10px 14px; border-radius:10px; font-size:13.5px; font-weight:700; margin-bottom:16px;'>⚠️ 기존 보안 로그인 기간이 만료되었습니다. 아래 버튼을 눌러 다시 로그인해 주세요.</div>"
-    elif st.session_state.get("logged_out_flag"):
-        login_notice_html = "<div style='background:#eff6ff; border:1px solid #93c5fd; color:#1e40af; padding:10px 14px; border-radius:10px; font-size:13.5px; font-weight:700; margin-bottom:16px;'>🔒 로그아웃되었습니다. 다시 이용하시려면 아래 버튼으로 로그인해 주세요.</div>"
-    else:
-        login_notice_html = "<div style='background:#f1f5f9; border:1px solid #cbd5e1; color:#334155; padding:10px 14px; border-radius:10px; font-size:13px; font-weight:600; margin-bottom:16px;'>💡 기존 로그인 정보가 남아 있다면 잠시 후 자동 로그인됩니다.<br>처음 이용하시거나 자동 로그인이 되지 않으면 아래 버튼을 눌러 다시 로그인해 주세요.</div>"
-
     st.markdown(f"""
         <div class="login-card">
             <div style="font-size: 42px; margin-bottom: 10px;">🔐</div>
             <h3 style="margin: 0 0 12px 0; color: #1e293b; font-weight: 800;">구글 워크스페이스 안전 연동</h3>
-            {login_notice_html}
             <p style="color: #475569; font-size: 14px; margin-bottom: 20px; line-height: 1.7;">
+                서비스를 시작하려면 아래 버튼을 눌러 본인의 구글 계정으로 로그인해 주세요.<br>
                 한 번 로그인하면 <b>앱을 닫아도 로그아웃 전까지 계정이 영구 유지</b>되며,<br>
                 모든 데이터는 <b>본인의 구글 시트와 캘린더에만 독립적으로 저장</b>됩니다.
             </p>
@@ -1081,7 +1071,7 @@ def extract_response_text(response):
         reasons.append(f"finish_reason={finish_reason_str}")
     return "", (", ".join(reasons) if reasons else "EMPTY_TEXT")
 
-def build_model_gen_config(model_name, json_schema, include_thinking_config=True):
+def build_model_gen_config(model_name, json_schema):
     max_tokens = MODEL_MAX_OUTPUT_TOKENS.get(model_name, DEFAULT_MAX_OUTPUT_TOKENS)
     config_kwargs = {
         "response_mime_type": "application/json",
@@ -1089,78 +1079,43 @@ def build_model_gen_config(model_name, json_schema, include_thinking_config=True
         "temperature": 0.1,
         "max_output_tokens": max_tokens,
     }
-    if include_thinking_config and ("2.5" in model_name or "3." in model_name or "latest" in model_name) and hasattr(types, "ThinkingConfig"):
+    if ("2.5" in model_name or "latest" in model_name) and hasattr(types, "ThinkingConfig"):
         try:
             config_kwargs["thinking_config"] = types.ThinkingConfig(thinking_budget=0)
         except Exception:
             pass
     return types.GenerateContentConfig(**config_kwargs)
 
-def discover_available_flash_models(client_gemini, exclude_models):
-    discovered = []
-    try:
-        for m in client_gemini.models.list():
-            m_name = getattr(m, "name", "") or ""
-            short_name = m_name.replace("models/", "").strip()
-            if not short_name or short_name in exclude_models:
-                continue
-            low = short_name.lower()
-            if "flash" not in low or any(skip in low for skip in ("image", "tts", "audio-only", "live", "embedding")):
-                continue
-            actions = getattr(m, "supported_actions", None) or getattr(m, "supported_generation_methods", None) or []
-            if actions and not any("generateContent" in str(a) for a in actions):
-                continue
-            discovered.append(short_name)
-    except Exception:
-        pass
-    discovered.sort(reverse=True)
-    return discovered[:5]
-
 if "last_processed_hash" not in st.session_state:
     st.session_state["last_processed_hash"] = None
 
 def generate_with_model_fallback(client_gemini, contents_payload, json_schema):
     last_error = None
-    candidate_models = list(GEMINI_MODEL_CANDIDATES)
-    discovered_checked = False
-
     for attempt in range(2):
-        idx = 0
-        while idx < len(candidate_models):
-            model_name = candidate_models[idx]
-            idx += 1
-            for use_thinking in (True, False):
-                try:
-                    model_config = build_model_gen_config(model_name, json_schema, include_thinking_config=use_thinking)
-                    response = client_gemini.models.generate_content(
-                        model=model_name,
-                        contents=contents_payload,
-                        config=model_config
-                    )
-                    raw_text, finish_reason_str = extract_response_text(response)
-                    if not raw_text.strip():
-                        last_error = RuntimeError(f"AI 응답 본문이 비어 있습니다 (모델: {model_name}, 사유: {finish_reason_str})")
-                        time.sleep(RETRY_DELAY_SECONDS)
-                        break
-                    return raw_text, model_name, finish_reason_str
-                except Exception as err:
-                    err_str = str(err)
-                    err_lower = err_str.lower()
-                    last_error = err
-                    if use_thinking and ("400" in err_str or "invalid_argument" in err_lower or "thinking" in err_lower):
-                        continue
-                    if "404" in err_str or "not_found" in err_lower or "no longer available" in err_lower or "not found" in err_lower or "timeout" in err_lower or "timed out" in err_lower or "deadline" in err_lower:
-                        break
-                    if "503" in err_str or "unavailable" in err_lower or "high demand" in err_lower or "overloaded" in err_lower or "429" in err_str or "resource_exhausted" in err_lower:
-                        time.sleep(RETRY_DELAY_SECONDS)
-                        break
-                    raise err
-        if not discovered_checked:
-            discovered_checked = True
-            extra_models = discover_available_flash_models(client_gemini, set(candidate_models))
-            if extra_models:
-                candidate_models = extra_models
-                continue
+        for model_name in GEMINI_MODEL_CANDIDATES:
+            try:
+                model_config = build_model_gen_config(model_name, json_schema)
+                response = client_gemini.models.generate_content(
+                    model=model_name,
+                    contents=contents_payload,
+                    config=model_config
+                )
+                raw_text, finish_reason_str = extract_response_text(response)
+                if not raw_text.strip():
+                    last_error = RuntimeError(f"AI 응답 본문이 비어 있습니다 (모델: {model_name}, 사유: {finish_reason_str})")
+                    time.sleep(RETRY_DELAY_SECONDS)
+                    continue
+                return raw_text, model_name, finish_reason_str
+            except Exception as err:
+                err_str = str(err)
+                err_lower = err_str.lower()
+                last_error = err
+                if "404" in err_str or "not_found" in err_lower or "no longer available" in err_lower or "not found" in err_lower or "timeout" in err_lower or "timed out" in err_lower or "deadline" in err_lower:
+                    continue
+                if "503" in err_str or "unavailable" in err_lower or "high demand" in err_lower or "overloaded" in err_lower or "429" in err_str or "resource_exhausted" in err_lower:
+                    time.sleep(RETRY_DELAY_SECONDS)
+                    continue
+                raise err
     raise last_error if last_error else RuntimeError("모든 Gemini 모델 호출에 실패했습니다.")
 
 def save_api_key_permanently(raw_key):
